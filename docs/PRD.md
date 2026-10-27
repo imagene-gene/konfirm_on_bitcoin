@@ -1,8 +1,10 @@
-# konfirm-lightning PRD
+# konfirm_on_bitcoin PRD
 
-Source: `../the original working brief (2026-10-26 working brief). This repo is a parallel
-product sharing Konfirm's backend/admin conventions — not a port of the four Soroban contracts,
-which don't translate to Bitcoin (Script isn't Turing-complete, no native multi-asset layer).
+Source: the original working brief (2026-10-26 working brief, copied in — this repo lives at
+`/Users/mac/konfirm_on_bitcoin`, a sibling of `/Users/mac/konfirm`, not nested inside it). This
+is a parallel product sharing Konfirm's backend/admin conventions — not a port of the four
+Soroban contracts, which don't translate to Bitcoin (Script isn't Turing-complete, no native
+multi-asset layer). See `/Users/mac/konfirm/docs/PRD.md` for the Stellar product this parallels.
 
 ## Decided wedge
 Same as Stellar Konfirm: agent-to-agent micropayments. On Bitcoin the nearest-fit analog is
