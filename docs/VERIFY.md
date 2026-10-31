@@ -50,7 +50,62 @@ Cross-checked independently against both nodes (not just the client's exit code)
 - **In-memory macaroon store, no liquidity/routing design.** Explicitly out of scope per
   `docs/PRD.md` — BM1 is the yes/no gate, not the product.
 
-## How to rerun
+---
+
+# BM2 — Verification Evidence
+
+Native Bitcoin treasury (2-of-3 P2WSH multisig + PSBT), proven live on regtest, 2026-10-31.
+Same `propose → approve → execute` shape as the Stellar treasury contract, but built entirely
+from bitcoind's own PSBT/multisig RPCs — no custom contract-equivalent logic (Wozniak rule).
+
+## Environment
+- Reused the already-funded regtest `bitcoind` from BM1 (`bm1/devnet`), rather than standing up
+  a fifth node.
+- Three signer wallets (`signer1`/`signer2`/`signer3`), each a normal descriptor wallet holding
+  one real private key — mirrors the Stellar `deployer`/`signer2`/`signer3` roles.
+- One dedicated watch-only `treasury` wallet (`disable_private_keys=true`) holding the
+  `wsh(multi(2,...))` descriptor — this is where the multisig UTXOs live and where PSBTs get
+  built. Signer wallets never import this descriptor; a PSBT already carries its own
+  witnessScript, so `walletprocesspsbt` signs correctly using only the signer's own key.
+- Treasury address: `bcrt1qmpphs4lcmgal2vz89gj8u3eqrstlzdnuueza8427n4snmamavcuqs5u6la`, funded
+  with 5 BTC.
+- Scripts: `bm2/treasury/propose-settlement.sh`, `approve-settlement.sh`,
+  `execute-settlement.sh` — thin wrappers over `bitcoin-cli`, no hand-rolled PSBT parsing.
+
+## Result (two recorded runs)
+**Happy path, signer1+signer2 approve:**
+- `propose-settlement.sh <merchant_addr> 1.5` → unsigned PSBT
+- `approve-settlement.sh signer1 <psbt>` → partial sig, `complete: false`
+- `approve-settlement.sh signer2 <psbt>` → partial sig, `complete: false`
+- `execute-settlement.sh <sig1> <sig2>` → combined, `complete: true`, broadcast
+  `a94c3fc30683194f2e4aaeea35e9ece2bec1f7f215932254d204041abbdb8184`
+- After 1 confirmation: merchant received exactly 1.5 BTC
+  (`getreceivedbyaddress` cross-checked, not just the broadcast exit code); treasury balance
+  moved 5.0 → 3.49999811 (1.5 paid + ~0.0000019 real network fee).
+
+**Happy path again, signer2+signer3 approve (proves the threshold isn't hardcoded to one pair):**
+- Second settlement, 0.75 BTC to a second merchant address, broadcast
+  `fc173e296cf166be099002c5a560d2178cc9238f5f80bcebadf982e668debc70`, 1 confirmation, merchant
+  balance cross-checked at exactly 0.75 BTC, treasury balance moved 3.49999811 → 2.74999622.
+
+**Fail-safe path (matches the Stellar M2 evidence discipline — trap, don't fake success):**
+- Called `execute-settlement.sh` with only one real signature (same signer's PSBT passed twice,
+  simulating 1-of-2). Script correctly refused: `NOT ENOUGH SIGNATURES — settlement not
+  executed`, exit code 1, nothing broadcast. `finalizepsbt`'s own `complete: false` is checked
+  before ever calling `sendrawtransaction` — not inferred from a try/catch.
+
+## What this is not (yet)
+- **Regtest, not signet/mainnet.** No real-money or real-network-timing pressure tested yet.
+- **P2WSH, not Taproot MuSig2.** Simpler and more battle-tested, per the brief's own call —
+  MuSig2 key aggregation is a real upgrade path later, not needed to prove the mechanism.
+  Same tradeoff logic as BM1 choosing a hand-rolled L402 flow over `aperture`: prove the shape
+  first, optimize the primitive later.
+- **No admin UI yet.** This is the backend/scripting layer only, mirroring where the Stellar
+  treasury work was before its admin UI got built (backend PR #221 before frontend PR #224).
+- **Keys live in bitcoind wallets, not hardware/KMS.** Fine for proving the flow; a real signer
+  needs real key custody, exactly as flagged for the Stellar facilitator key hardening work.
+
+## How to rerun BM1
 ```
 BASE=bm1/devnet
 LIGHTNING_DIR="$BASE/node-a" PORT=4021 node bm1/resource-server/server.js &
@@ -59,3 +114,14 @@ LIGHTNING_DIR="$BASE/node-b" RESOURCE_URL="http://127.0.0.1:4021/paid-resource" 
 Nodes are left running after this verification run; see `bm1/devnet/node-a/config` and
 `node-b/config` for ports. Stop with `lightning-cli --lightning-dir=bm1/devnet/node-a stop` (and
 `node-b`), then `bitcoin-cli ... stop`.
+
+## How to rerun BM2
+```
+export BASE=bm1/devnet   # reuses BM1's funded regtest bitcoind
+PSBT=$(bm2/treasury/propose-settlement.sh <merchant_addr> <amount_btc>)
+S1=$(bm2/treasury/approve-settlement.sh signer1 "$PSBT")
+S2=$(bm2/treasury/approve-settlement.sh signer2 "$PSBT")
+bm2/treasury/execute-settlement.sh "$S1" "$S2"
+```
+Any 2 of `signer1`/`signer2`/`signer3` work. Wallets (`treasury`, `signer1-3`, `miner`) persist
+in `bm1/devnet/bitcoind`; `loadwallet` them after a bitcoind restart — they aren't auto-loaded.

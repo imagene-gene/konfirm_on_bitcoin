@@ -13,11 +13,16 @@ Lightning + L402 (HTTP 402 over Lightning), not a straight port of the `channel`
 ## Build order (smallest/most-uncertain question first)
 - [x] **BM1 — Answer Einstein's question (2026-10-27, regtest).** One agent, one resource
   server, one L402-gated API call, paid over a real Lightning channel. **Yes** — see
-  `docs/VERIFY.md` for the recorded run and cross-checked evidence. Still needs a signet repeat
-  (real confirmation times, real faucet) before this milestone is fully closed — regtest only
-  proves the mechanism, not real-network conditions.
-- [ ] BM2 — Treasury-on-Bitcoin: native multisig (P2WSH/Taproot MuSig2) + PSBT
-  propose/approve/execute, mirroring the Stellar treasury admin UX.
+  `docs/VERIFY.md` for the recorded run and cross-checked evidence. **Signet repeat is
+  in progress, not closed**: public signet `bitcoind` IBD finished 2026-10-29, but the agent
+  node's real funding deposit (address `tb1q8a07tn66ttg3y6nmth8s7qmg5vdlc0xqnjnkh7`, provided
+  by the user) hadn't arrived as of 2026-10-31 — this is a real external-faucet/manual-funding
+  dependency, not a code blocker. Started BM2 in the meantime since it doesn't depend on this.
+- [x] **BM2 — Treasury-on-Bitcoin (2026-10-31, regtest).** 2-of-3 P2WSH multisig + PSBT
+  propose/approve/execute, mirroring the Stellar treasury admin flow. Two real settlements
+  broadcast and confirmed (two different signer pairs), plus a fail-safe test proving
+  under-signed PSBTs are refused, not faked. See `docs/VERIFY.md`. Signet repeat not done yet —
+  same real-network-conditions gap as BM1.
 - [ ] BM3 — Classic payment acceptance: sats-denominated payment links, L1 reconciler watching
   confirmations.
 - [ ] BM4 — Taproot Assets channel (stablecoin-denominated). Highest technical risk — last,
@@ -38,3 +43,14 @@ Lightning + L402 (HTTP 402 over Lightning), not a straight port of the `channel`
 ## Explicitly out of scope for BM1
 Treasury, compliance, multi-asset, UI, channel liquidity/routing automation, watchtower. These
 are Musk's "build for scale" concerns for BM2+ once BM1 proves the mechanism works at all.
+
+## BM2 scope (current)
+- `bm2/treasury/propose-settlement.sh`, `approve-settlement.sh`, `execute-settlement.sh` — thin
+  `bitcoin-cli` wrappers, no hand-rolled PSBT/multisig logic (Wozniak rule).
+- P2WSH 2-of-3 multisig, not Taproot MuSig2 — simpler, more battle-tested; MuSig2 key
+  aggregation is a later optimization, not needed to prove the propose/approve/execute shape.
+- Reuses BM1's regtest `bitcoind` rather than a dedicated BM2 devnet — one less moving part.
+
+## Explicitly out of scope for BM2
+Admin UI (mirrors where Stellar's treasury was before its UI landed), real key custody
+(hardware/KMS — same gap flagged for the Stellar facilitator key), signet/mainnet.
