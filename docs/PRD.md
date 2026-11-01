@@ -23,8 +23,12 @@ Lightning + L402 (HTTP 402 over Lightning), not a straight port of the `channel`
   broadcast and confirmed (two different signer pairs), plus a fail-safe test proving
   under-signed PSBTs are refused, not faked. See `docs/VERIFY.md`. Signet repeat not done yet —
   same real-network-conditions gap as BM1.
-- [ ] BM3 — Classic payment acceptance: sats-denominated payment links, L1 reconciler watching
-  confirmations.
+- [x] **BM3 — Classic payment acceptance (2026-11-01, regtest).** Sats-denominated payment
+  links + an L1 reconciler that independently attests confirmed payments, deduped by txid — "a
+  confirmed Bitcoin tx already is the attestation," no contract needed. Four recorded cases:
+  unpaid (no false attestation), paid-in-full (attested with real txid), dedup (rerun finds
+  nothing new), and a real underpayment (correctly flagged `underpaid`, not silently accepted).
+  See `docs/VERIFY.md`. Signet repeat not done yet — same gap as BM1/BM2.
 - [ ] BM4 — Taproot Assets channel (stablecoin-denominated). Highest technical risk — last,
   smallest real-money exposure, treated as an experiment with a defined kill criterion.
 
@@ -54,3 +58,14 @@ are Musk's "build for scale" concerns for BM2+ once BM1 proves the mechanism wor
 ## Explicitly out of scope for BM2
 Admin UI (mirrors where Stellar's treasury was before its UI landed), real key custody
 (hardware/KMS — same gap flagged for the Stellar facilitator key), signet/mainnet.
+
+## BM3 scope (current)
+- `bm3/payment-links/create-link.js`: fresh address + expected amount, recorded locally.
+- `bm3/reconciler/reconcile.js`: independently verifies each link against bitcoind
+  (`listreceivedbyaddress` + `gettransaction`), attests once confirmations clear, dedupes by
+  txid, flags real underpayment rather than accepting it silently.
+- Dedicated `merchant-payments` wallet (receiving only, separate from `miner`/`treasury`/signers).
+
+## Explicitly out of scope for BM3
+Payment-link UI, QR/deep-link checkout, a real database (local JSON stands in for
+konfirm-backend's Postgres model), overpayment/refund handling, signet/mainnet.

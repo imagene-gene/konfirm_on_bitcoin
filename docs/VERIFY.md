@@ -125,3 +125,55 @@ bm2/treasury/execute-settlement.sh "$S1" "$S2"
 ```
 Any 2 of `signer1`/`signer2`/`signer3` work. Wallets (`treasury`, `signer1-3`, `miner`) persist
 in `bm1/devnet/bitcoind`; `loadwallet` them after a bitcoind restart — they aren't auto-loaded.
+
+---
+
+# BM3 — Verification Evidence
+
+Classic payment acceptance, proven live on regtest, 2026-11-01. Per the brief: "a confirmed
+Bitcoin tx already is the attestation" — no payment contract needed, just a reconciler that
+independently verifies against the chain, same discipline as konfirm-backend's Horizon
+reconciler never trusting a client's say-so.
+
+## Environment
+- Reused BM1/BM2's regtest `bitcoind` (`bm1/devnet`), plus a new dedicated
+  `merchant-payments` wallet (receiving only — distinct from `miner`, `treasury`, `signer1-3`).
+- `bm3/payment-links/create-link.js`: issues a fresh address + expected amount, recorded in
+  `bm3/.state/links.json`.
+- `bm3/reconciler/reconcile.js`: for each pending link, asks bitcoind directly
+  (`listreceivedbyaddress` + `gettransaction`) what was actually received — never trusts the
+  payer — and attests once confirmations clear the threshold. One attestation per txid,
+  deduped, written to `bm3/.state/attestations.json`.
+
+## Result (three recorded cases)
+1. **Before payment:** reconciler run against a pending link → `0 new attestation(s)`. Confirms
+   it doesn't fabricate an attestation just because a link exists.
+2. **Paid in full:** link for 0.25 BTC, paid via a real `sendtoaddress` from `miner`
+   (txid `dcf0af597f1053367eac7156780eec8caa66237201fb9e40144de5ec7f8d5c67`), 2 confirmations.
+   Reconciler attested it: `received_btc: 0.25`, `matches_expected: true`. Link status flipped
+   to `attested`.
+3. **Dedup:** reran the reconciler with no new payment → `0 new attestation(s)`, confirming the
+   first txid isn't re-attested.
+4. **Underpaid (real short payment, not simulated):** link for 0.5 BTC, paid only 0.3 BTC
+   (txid `c9414649cc41b3101e595178c06fe34687b30b9b39aa2121a17329d8332bedd3`), 1 confirmation.
+   Reconciler recorded the real amount received (`received_btc: 0.3`) with
+   `matches_expected: false` and set link status to `underpaid` — it does not silently treat a
+   short payment as settled.
+
+## What this is not (yet)
+- **Regtest, not L1 mainnet/signet.** No real fee-market or mempool pressure tested.
+- **No payment links UI, no QR/SEP-7-equivalent deep link.** Backend/reconciler layer only,
+  same stage BM1 and BM2 are at.
+- **State is a local JSON file, not a database.** Fine for proving the reconciler logic; a real
+  deployment needs the same Postgres-backed model konfirm-backend already uses.
+- **No overpayment handling, no partial-refund path.** Underpaid is detected and flagged; what
+  to do about it (wait for a top-up? refund? mark failed after a timeout?) is a product decision
+  not made here.
+
+## How to rerun BM3
+```
+export BASE=bm1/devnet
+node bm3/payment-links/create-link.js 0.25 "order-123"
+# pay the printed address from any wallet, mine confirmations, then:
+node bm3/reconciler/reconcile.js 1   # 1 = min confirmations required
+```

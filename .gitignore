@@ -1,5 +1,6 @@
 bm1/devnet/
 bm1/devnet-signet/
 bm2/treasury/.*.psbt
+bm3/.state/
 node_modules/
 *.log
