@@ -11,13 +11,18 @@ Same as Stellar Konfirm: agent-to-agent micropayments. On Bitcoin the nearest-fi
 Lightning + L402 (HTTP 402 over Lightning), not a straight port of the `channel` contract.
 
 ## Build order (smallest/most-uncertain question first)
-- [x] **BM1 — Answer Einstein's question (2026-10-27, regtest).** One agent, one resource
-  server, one L402-gated API call, paid over a real Lightning channel. **Yes** — see
-  `docs/VERIFY.md` for the recorded run and cross-checked evidence. **Signet repeat is
-  in progress, not closed**: public signet `bitcoind` IBD finished 2026-10-29, but the agent
-  node's real funding deposit (address `tb1q8a07tn66ttg3y6nmth8s7qmg5vdlc0xqnjnkh7`, provided
-  by the user) hadn't arrived as of 2026-10-31 — this is a real external-faucet/manual-funding
-  dependency, not a code blocker. Started BM2 in the meantime since it doesn't depend on this.
+- [x] **BM1 — Answer Einstein's question (2026-10-27, regtest; rebuilt 2026-11-02).** One
+  agent, one resource server, one L402-gated API call, paid over a real Lightning channel.
+  **Yes** — see `docs/VERIFY.md`. **Rebuilt after a user-requested stress test found the first
+  cut violated the brief's own Jobs principle**: the "merchant" ran its own Lightning node,
+  which no real merchant would do. Rebuilt as `facilitator/` (Konfirm's own node, the only one
+  anyone else has to touch) + `merchant-backend/` (zero Lightning code, HTTP-only), and the
+  topology changed from a direct agent↔merchant channel to a real 2-hop route
+  (`agent↔relay↔hub`), independently proven via `relay-node`'s own forwarding ledger — not just
+  asserted. See `docs/VERIFY.md`'s "BM1 rebuild" section. **Signet repeat still not closed**:
+  public signet `bitcoind` IBD finished 2026-10-29, but the agent node's funding deposit
+  (address `tb1q8a07tn66ttg3y6nmth8s7qmg5vdlc0xqnjnkh7`, user-provided) hadn't arrived as of
+  2026-10-31 — external dependency, not a code blocker.
 - [x] **BM2 — Treasury-on-Bitcoin (2026-10-31, regtest).** 2-of-3 P2WSH multisig + PSBT
   propose/approve/execute, mirroring the Stellar treasury admin flow. Two real settlements
   broadcast and confirmed (two different signer pairs), plus a fail-safe test proving
@@ -32,17 +37,22 @@ Lightning + L402 (HTTP 402 over Lightning), not a straight port of the `channel`
 - [ ] BM4 — Taproot Assets channel (stablecoin-denominated). Highest technical risk — last,
   smallest real-money exposure, treated as an experiment with a defined kill criterion.
 
-## BM1 scope (current)
-- Two local Lightning nodes (core-lightning), one channel, funded on regtest first for fast
-  correctness proof, then signet for real evidence per `docs/VERIFY.md` discipline (real nodes,
-  recorded result — no mocks).
-- `resource-server/`: a tiny HTTP API that 402s an unpaid request with an L402 challenge
-  (macaroon + BOLT11 invoice), and only serves the resource once presented a valid
-  `Authorization: L402 <macaroon>:<preimage>` matching a settled invoice.
-- `agent-client/`: calls the resource server, parses the 402 challenge, pays the invoice via the
-  agent node's Lightning RPC, retries with the L402 header.
-- No custom contract-equivalent logic — reuse CLN's own HTLC/invoice mechanics (Wozniak rule:
-  fewer custom lines is a security property).
+## BM1 scope (current, post-rebuild)
+- Three local Lightning nodes: `hub-node` (facilitator-owned, formerly `resource-server-node`),
+  `relay-node` (proves multi-hop), `agent-node`. Topology is `agent↔relay↔hub`, not a direct
+  agent↔hub channel — a direct channel would let payment route around the proof.
+- `facilitator/`: this is Konfirm. Owns the hub node. Exposes `POST /v1/charges` and
+  `GET /v1/charges/:id?macaroon=...` (server-verified). The only Lightning-aware HTTP service
+  in the whole flow.
+- `merchant-backend/`: a real merchant's own API server. Zero Lightning/Bitcoin CLI calls —
+  only talks to the facilitator over HTTP. This is the piece that makes the integration
+  contract actually "one API call, like Stripe," per the brief's own Jobs principle.
+- `agent-client/`: unchanged from the original BM1 — it was already topology-agnostic, calling
+  the resource server, parsing the 402 challenge, paying via its own Lightning RPC.
+- `resource-server/` (original): superseded, kept for history only. Do not use as the
+  integration model — it's the thing the rebuild fixed.
+- No custom contract-equivalent logic anywhere — reuse CLN's own HTLC/invoice/routing mechanics
+  (Wozniak rule: fewer custom lines is a security property).
 
 ## Explicitly out of scope for BM1
 Treasury, compliance, multi-asset, UI, channel liquidity/routing automation, watchtower. These

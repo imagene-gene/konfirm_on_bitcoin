@@ -177,3 +177,78 @@ node bm3/payment-links/create-link.js 0.25 "order-123"
 # pay the printed address from any wallet, mine confirmations, then:
 node bm3/reconciler/reconcile.js 1   # 1 = min confirmations required
 ```
+
+---
+
+# BM1 rebuild — architecture stress test and fix (2026-11-02)
+
+**Finding (user-requested stress test against the original working brief's own design rules):**
+the original BM1 (`bm1/resource-server/`) had the "merchant" shell out to its *own*
+`lightning-cli`. That directly violates the brief's own Jobs principle — *"the integration
+contract stays one API call, exactly like Stripe... never exposed to the merchant"* — and the
+original test only ever used a direct private channel, which never proved Lightning's actual
+value (multi-hop routing) over a bespoke 2-party channel. BM1 as first built was a tech demo of
+the L402 mechanism, not a demo of Konfirm as a payment processor.
+
+## What changed
+- **`bm1/facilitator/`** — this *is* Konfirm. It owns the Lightning node. Exposes
+  `POST /v1/charges` (merchant requests an L402 challenge) and
+  `GET /v1/charges/:id?macaroon=...` (merchant polls settlement, macaroon verified server-side
+  by HMAC before any status is revealed). A merchant never touches a node.
+- **`bm1/merchant-backend/`** — the rebuilt "resource server." Contains zero Lightning or
+  Bitcoin CLI calls (verified: `grep -c "lightning-cli\|lightningd\|bitcoin-cli"` on the file
+  matches only the comment explaining this, not actual code). Only ever calls the facilitator
+  over plain HTTP.
+- **Topology changed from a direct channel to a real 2-hop route**: closed the original
+  agent↔hub direct channel (`close` call, mutual close, confirmed
+  `f99c6971b0bfa01c5ee82c8504969ac8bc4e91bef6a225ab66ec7e1e2f92a5b4`) and opened
+  `agent-node ↔ relay-node ↔ hub-node` instead, so the agent genuinely has no direct channel to
+  the invoice-issuing node.
+- `bm1/resource-server/` and `bm1/agent-client/` are left in place (agent-client needed no
+  changes — it was already topology-agnostic) for history; `resource-server/` is superseded by
+  `facilitator/` + `merchant-backend/` and should not be used as the integration model.
+
+## Result (recorded run)
+```
+[agent] requesting resource without payment...
+[agent] got 402, challenge: L402 macaroon="b2b720e1-...", invoice="lnbcrt10n1p4ws0l9..."
+[agent] paying invoice over the real Lightning channel...
+[agent] payment settled, preimage=e36bf7397309cbe27077843052ac3d7ce4e74cd41407ae6637e5f30a780e675d
+[agent] retrying with L402 credential...
+[agent] got 200: {"ok":true,"resource":"the answer is 42","paid_sat":1}
+[agent] BM1 PASSED
+```
+
+Cross-checked independently, same discipline as the original BM1 (never trust the happy-path
+exit code alone):
+- **Multi-hop proof**: relay-node's own `listforwards` (not the agent's or hub's say-so) shows
+  it received 1001 msat on `180x2x0` (from agent) and forwarded exactly 1000 msat out on
+  `180x1x0` (to hub), 1 msat fee, `status: settled`. The agent had zero direct channel to the
+  hub — this payment could not have settled without genuinely routing through relay-node.
+- **Hub's own invoice record** (`listinvoices` on the facilitator's node, independent of the
+  facilitator process's in-memory claim): `status: paid`, `amount_received_msat: 1000`.
+- **Merchant code audit**: zero real Lightning/Bitcoin CLI invocations in
+  `merchant-backend/server.js` — the architecture claim is actually true, not just asserted.
+
+## What this still is not
+- **Facilitator state is in-memory, not persisted.** Same gap as BM1's original macaroon store;
+  a restart loses in-flight charges. Needs the same Postgres model as konfirm-backend before
+  this is more than a proof.
+- **One facilitator node, no redundancy, no liquidity management.** Proves the shape works;
+  running a real LSP-grade hub (inbound liquidity for merchants, rebalancing, watchtowers) is
+  still the Musk-principle gap flagged from the start and not addressed here.
+- **Regtest only.** Same signet-repeat gap as before — multi-hop routing over real-network
+  conditions (actual fee markets, real peer selection, real failure modes) is unverified.
+- **Facilitator and merchant-backend auth is a bearer macaroon, no merchant account system.**
+  Fine to prove the shape; a real Konfirm needs merchant onboarding/API keys, matching how
+  Stripe (and Stellar Konfirm's own backend) actually gate `POST /v1/charges`-equivalent calls.
+
+## How to rerun
+```
+export BASE=bm1/devnet
+LIGHTNING_DIR="$BASE/node-a" PORT=4030 node bm1/facilitator/server.js &
+FACILITATOR_URL="http://127.0.0.1:4030" PORT=4031 node bm1/merchant-backend/server.js &
+LIGHTNING_DIR="$BASE/node-b" RESOURCE_URL="http://127.0.0.1:4031/paid-resource" node bm1/agent-client/client.js
+```
+Requires the `agent-node ↔ relay-node ↔ hub-node` topology (see `bm1/devnet/node-relay/`) —
+a direct agent↔hub channel would let payment route directly and defeat the multi-hop proof.
