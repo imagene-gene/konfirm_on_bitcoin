@@ -1,0 +1,9 @@
+{
+  "name": "konfirm-on-bitcoin",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Konfirm on Bitcoin — BM1-BM4 proofs and launch-readiness work",
+  "dependencies": {
+    "pg": "^8.23.1"
+  }
+}

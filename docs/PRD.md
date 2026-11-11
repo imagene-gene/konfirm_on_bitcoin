@@ -36,6 +36,23 @@ Lightning + L402 (HTTP 402 over Lightning), not a straight port of the `channel`
   See `docs/VERIFY.md`. Signet repeat not done yet — same gap as BM1/BM2.
 - [ ] BM4 — Taproot Assets channel (stablecoin-denominated). Highest technical risk — last,
   smallest real-money exposure, treated as an experiment with a defined kill criterion.
+  Deliberately not started during the 2026-11-10 launch-readiness pass: `tapd` is LND-native,
+  same CLN-compatibility gap as the rejected aperture swap below, and needs its own dedicated
+  slice, not a tail-end add.
+
+## Launch-readiness pass (2026-11-10, regtest) — see `docs/VERIFY.md` for proof
+Closed: facilitator persistence + per-merchant API keys (Postgres, restart-durability proven
+live), BM3 moved from local JSON to Postgres (dedup now a DB constraint), key-custody backup +
+restore drill (proven live, both the happy path and a wrong-passphrase failure), ops health
+monitoring (proven live against both a healthy and a killed facilitator), a documented
+underpayment/expiry default for BM3 (24h, no auto-refund).
+Monitoring is now wired into `launchd` (every 5 min, confirmed firing on schedule) — see
+`docs/VERIFY.md`.
+**Still open, unchanged in kind, not just unfinished detail**: the encrypted key backup hasn't been moved off this machine; there is
+still no real watchtower or HSM/KMS; signet is
+still blocked on the same external deposit as of 2026-11-10; the facilitator has no payout leg
+from its hub-node channel balance to a merchant. Evaluated and rejected: swapping to Lightning
+Labs' `aperture` for L402 (LND-only, incompatible with this CLN-based stack).
 
 ## BM1 scope (current, post-rebuild)
 - Three local Lightning nodes: `hub-node` (facilitator-owned, formerly `resource-server-node`),

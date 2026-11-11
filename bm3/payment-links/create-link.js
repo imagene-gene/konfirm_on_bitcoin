@@ -1,14 +1,13 @@
 // BM3 payment links — a merchant-facing payment request: a fresh receiving address plus the
-// expected amount, recorded so the reconciler (reconciler/reconcile.js) can independently verify
-// against bitcoind rather than trusting whatever the payer later claims to have sent.
+// expected amount, recorded in Postgres (was a local JSON file; see db/schema.sql) so the
+// reconciler (reconciler/reconcile.js) can independently verify against bitcoind rather than
+// trusting whatever the payer later claims to have sent.
 // Usage: node create-link.js <amount_btc> [label]
 const { execFileSync } = require('child_process');
-const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
+const { pool } = require('../../lib/db');
 
 const BASE = process.env.BASE || '/Users/mac/konfirm_on_bitcoin/bm1/devnet';
-const STATE_FILE = path.join(__dirname, '..', '.state', 'links.json');
 
 function bcli(...args) {
   const out = execFileSync('bitcoin-cli', [
@@ -18,16 +17,6 @@ function bcli(...args) {
   return out.toString().trim();
 }
 
-function loadState() {
-  if (!fs.existsSync(STATE_FILE)) return { links: [] };
-  return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-}
-
-function saveState(state) {
-  fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
-}
-
 const amountBtc = process.argv[2];
 const label = process.argv[3] || 'payment-link';
 if (!amountBtc) {
@@ -35,18 +24,20 @@ if (!amountBtc) {
   process.exit(1);
 }
 
-const address = bcli('getnewaddress', label, 'bech32');
-const link = {
-  id: crypto.randomUUID(),
-  address,
-  amount_btc: Number(amountBtc),
-  label,
-  created_at: new Date().toISOString(),
-  status: 'pending',
-};
+(async () => {
+  const address = bcli('getnewaddress', label, 'bech32');
+  const id = crypto.randomUUID();
 
-const state = loadState();
-state.links.push(link);
-saveState(state);
+  const { rows } = await pool.query(
+    `INSERT INTO payment_links (id, address, amount_btc, label)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id, address, amount_btc, label, status, created_at, expires_at`,
+    [id, address, Number(amountBtc), label],
+  );
 
-console.log(JSON.stringify(link, null, 2));
+  console.log(JSON.stringify(rows[0], null, 2));
+  await pool.end();
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

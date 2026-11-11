@@ -252,3 +252,119 @@ LIGHTNING_DIR="$BASE/node-b" RESOURCE_URL="http://127.0.0.1:4031/paid-resource" 
 ```
 Requires the `agent-node ↔ relay-node ↔ hub-node` topology (see `bm1/devnet/node-relay/`) —
 a direct agent↔hub channel would let payment route directly and defeat the multi-hop proof.
+
+---
+
+# Launch-readiness pass (2026-11-10)
+
+Addresses the top-5 risk-ranked gaps plus the secondary scope items from the launch-readiness
+review. Regtest only — nothing here changes the signet/mainnet status below.
+
+## 2. Key custody — backup + restore drill built and proven
+`ops/backup-keys.sh` / `ops/restore-drill.sh`. Previously: `hsm_secret` (node identity/channel
+keys) and `emergency.recover` (SCB) for all three CLN nodes, plus the three signer wallets'
+private descriptors and the facilitator's Postgres-persisted macaroon secret, existed in exactly
+one place with no backup — disk loss meant total, unrecoverable loss.
+- Backup: one AES-256-CBC/PBKDF2-encrypted archive (openssl, no new dependency) + a sealed
+  SHA-256 manifest. Ran live: `ops/.backups/konfirm-btc-backup-20261110T085656Z.tar.enc`.
+- Restore drill run live: decrypted into a scratch dir, all 10 files verified byte-for-byte
+  against the sealed manifest — **PASSED**.
+- Negative case run live: wrong passphrase → `bad decrypt`, exit 1, no silent corruption.
+- **Still open**: the archive only exists on this one machine right now. The script's own
+  output tells the operator to move it off-machine; that physical step hasn't been done. An
+  untested backup sitting next to the thing it backs up is not yet a real mitigation.
+
+## 3. Signet — still blocked, re-checked live
+`scantxoutset` against the funding address `tb1q8a07tn66ttg3y6nmth8s7qmg5vdlc0xqnjnkh7` on
+2026-11-10: `total_amount: 0.0`. Signet `bitcoind` itself is fully synced (height 330219). The
+deposit still has not arrived, 10 days after the first check. External dependency, unchanged.
+
+## 4. Facilitator persistence + merchant accounts — rebuilt on Postgres, proven
+`db/schema.sql`, `lib/db.js`, `bm1/facilitator/server.js` (v2), `bm1/facilitator/provision-merchant.js`.
+- Charge state and the macaroon HMAC secret moved from in-memory to Postgres (`konfirm_btc_dev`).
+- Per-merchant API keys (`provision-merchant.js`, sha256-hashed at rest, raw key shown once) —
+  `POST /v1/charges` now requires `Authorization: Bearer <api_key>` and attributes every charge
+  to a specific `merchant_id`; a second real merchant can now actually be onboarded.
+- **Restart-durability test run live**: created a charge, paid the real BOLT11 invoice over the
+  agent↔relay↔hub route, then `kill -9`'d the facilitator process mid-flow and restarted it fresh.
+  The macaroon issued by the dead process still verified against the new process (secret reloaded
+  from Postgres), and `GET /v1/charges/:id` correctly reported `settled: true` — cross-checked
+  independently against the hub node's own `listinvoices` (`status: paid`,
+  `amount_received_msat: 1000`), not the facilitator's cached flag.
+- **Auth-rejection test run live**: no API key → 401; garbage API key → 401; real API key → 200.
+- Full BM1 happy path rerun end-to-end against the new facilitator — still `BM1 PASSED`.
+
+## 5. Ops safety net — monitoring built and proven; watchtower confirmed absent, not faked
+`ops/healthcheck.js`, `ops/healthcheck-cron.sh`.
+- Independently checks bitcoind, all three CLN nodes (and flags any channel not
+  `CHANNELD_NORMAL`/`ONCHAIN`), the facilitator HTTP endpoint, the merchant-backend HTTP endpoint,
+  and the Postgres connection. Reports a single `ok`/`degraded` verdict naming the specific
+  failing check, exits nonzero on any failure.
+- **Run live, both states**: all green → exit 0; `kill -9`'d the facilitator → correctly reported
+  `degraded`, `failing: ["http:facilitator"]`, exit 1.
+- Cron wrapper logs every run to `ops/.logs/healthcheck.log`, failures additionally to
+  `ops/.logs/alerts.log`.
+- **Installed into launchd (2026-11-10), confirmed live**: `~/Library/LaunchAgents/com.konfirm-on-bitcoin.healthcheck.plist`,
+  `StartInterval=300` (every 5 min), `RunAtLoad=true`. Bootstrapped with `launchctl bootstrap`
+  (exit 0), confirmed running via `launchctl list`, and confirmed it actually fired on schedule —
+  not just loaded — by observing a new timestamped entry in `ops/.logs/healthcheck.log`
+  (`2026-11-10T10:18:45Z`) distinct from the manual test run before it.
+  Manage with: `launchctl list | grep konfirm-on-bitcoin` (check it's running),
+  `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.konfirm-on-bitcoin.healthcheck.plist`
+  (stop it).
+- **Watchtower: searched for, confirmed absent.** No `teos`/watchtower binary exists anywhere on
+  this machine (checked, not assumed). CLN's own `chanbackup` plugin is active (confirmed via
+  `staticbackup`) — that protects against operator data loss, not against a counterparty cheating
+  while the hub is offline. A real watchtower (e.g. TEOS) is still an open gap, not implemented.
+
+## Secondary items (previously "not in top 5")
+- **BM3 state moved from local JSON to Postgres** (`payment_links`, `payment_attestations` —
+  `db/schema.sql`). Dedup is now a DB constraint (`txid PRIMARY KEY`), not an in-process `Set`
+  that resets on restart. The 2026-11-01 evidence (both links, both attestations) was carried
+  over via `bm3/migrate-json-to-db.js` — not lost.
+- **Underpayment/expiry policy decided and implemented** (previously an explicitly undecided
+  product call): a pending or underpaid link expires 24h after creation; no automatic refund (no
+  return address exists in this flow). This is a default, not a researched product decision —
+  revisit before launch. **Proven live**: created a link, fast-forwarded its `expires_at` into
+  the past, reran the reconciler — correctly flipped to `expired`.
+- **Full BM3 flow rerun end-to-end on the new DB backend**: created a link, paid it from `miner`,
+  mined a confirmation, reconciled → attested; reran reconciler → `0 new attestation(s)` (dedup
+  via DB constraint, not memory).
+- **Aperture L402 swap: evaluated, rejected.** Aperture is built on LND's gRPC; this entire stack
+  is core-lightning. Forcing the swap means discarding proven BM1 work or hand-building an
+  LND-shaped adapter — worse than the hand-rolled scheme it would replace. Kept the hand-rolled
+  macaroon flow, now hardened (persisted secret, timing-safe compare, per-merchant auth).
+- **BM4 (Taproot Assets): deliberately not started.** Flagged in the PRD as highest technical
+  risk; `tapd` is also LND-native, same compatibility problem as aperture, and starting it as a
+  tail-end add here risked a half-finished result. Needs its own dedicated slice with a defined
+  kill criterion.
+
+## What is still not done
+- The encrypted backup exists but **has not been moved off this machine**.
+- No real watchtower. No HSM/KMS (keys are still in local wallet files, now at least backed up).
+- Still regtest-only; signet is still blocked on an external deposit.
+- No merchant payout leg from the facilitator's hub-node channel balance to the merchant — funds
+  settle into Konfirm's own node and stop there.
+
+## How to rerun the launch-readiness checks
+```
+export DATABASE_URL="postgresql:///konfirm_btc_dev"
+node db/migrate.js                                   # idempotent
+
+# facilitator (now DB-backed, requires a provisioned merchant API key)
+node bm1/facilitator/provision-merchant.js "Some Merchant"
+LIGHTNING_DIR=bm1/devnet/node-a PORT=4030 node bm1/facilitator/server.js &
+MERCHANT_API_KEY="<key from above>" FACILITATOR_URL="http://127.0.0.1:4030" PORT=4031 \
+  node bm1/merchant-backend/server.js &
+LIGHTNING_DIR=bm1/devnet/node-b RESOURCE_URL="http://127.0.0.1:4031/paid-resource" \
+  node bm1/agent-client/client.js
+
+# bm3, now DB-backed
+node bm3/payment-links/create-link.js 0.1 "order-x"
+node bm3/reconciler/reconcile.js 1
+
+# ops
+node ops/healthcheck.js
+BACKUP_PASSPHRASE="..." ops/backup-keys.sh
+BACKUP_PASSPHRASE="..." ops/restore-drill.sh ops/.backups/<archive>.tar.enc
+```

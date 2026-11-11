@@ -4,3 +4,6 @@ bm2/treasury/.*.psbt
 bm3/.state/
 node_modules/
 *.log
+ops/.backups/
+ops/.logs/
+.env

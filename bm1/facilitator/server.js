@@ -1,35 +1,65 @@
 // The facilitator — this is "Konfirm" itself. It owns the only Lightning node a merchant ever
 // has to know about. A merchant backend integrates via these two HTTP endpoints and never runs
-// lightning-cli, never peers a channel, never touches liquidity. That's the whole point: the
-// brief's own Jobs principle ("the integration contract stays one API call, exactly like
-// Stripe... never exposed to the merchant") was violated by BM1's first cut, where the resource
-// server shelled out to its own node. This fixes that.
+// lightning-cli, never peers a channel, never touches liquidity.
+//
+// v2 (launch-readiness pass): charge state and the macaroon secret are now Postgres-backed
+// (db/schema.sql) instead of in-memory — a restart no longer silently loses in-flight charges
+// or invalidates every macaroon issued before it. POST /v1/charges now requires a per-merchant
+// API key (provision-merchant.js), so a second real merchant can actually be onboarded instead
+// of sharing one implicit identity.
 const http = require('http');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 const execFileAsync = promisify(execFile);
+const { pool } = require('../../lib/db');
 
 const LIGHTNING_DIR = process.env.LIGHTNING_DIR; // the facilitator's own hub node
-const macaroonSecret = crypto.randomBytes(32);
-const charges = new Map(); // charge_id -> { paymentHash, amountMsat, resourceId, settled }
 
 async function cli(...args) {
   const { stdout } = await execFileAsync('lightning-cli', [`--lightning-dir=${LIGHTNING_DIR}`, '-N', 'none', ...args]);
   return JSON.parse(stdout);
 }
 
+let macaroonSecret; // hex string, loaded/created once at boot, persisted so restarts don't invalidate outstanding macaroons
+
+async function loadOrCreateMacaroonSecret() {
+  const { rows } = await pool.query("SELECT value FROM facilitator_config WHERE key = 'macaroon_secret'");
+  if (rows.length) return rows[0].value;
+  const secret = crypto.randomBytes(32).toString('hex');
+  await pool.query(
+    "INSERT INTO facilitator_config (key, value) VALUES ('macaroon_secret', $1) ON CONFLICT (key) DO NOTHING",
+    [secret],
+  );
+  const after = await pool.query("SELECT value FROM facilitator_config WHERE key = 'macaroon_secret'");
+  return after.rows[0].value;
+}
+
 function makeMacaroon(chargeId) {
-  const sig = crypto.createHmac('sha256', macaroonSecret).update(chargeId).digest('hex');
+  const sig = crypto.createHmac('sha256', Buffer.from(macaroonSecret, 'hex')).update(chargeId).digest('hex');
   return `${chargeId}.${sig}`;
 }
 
 function verifyMacaroon(token) {
   const [chargeId, sig] = (token || '').split('.');
   if (!chargeId || !sig) return null;
-  const expected = crypto.createHmac('sha256', macaroonSecret).update(chargeId).digest('hex');
-  if (expected !== sig) return null;
-  return charges.get(chargeId) ? chargeId : null;
+  const expected = crypto.createHmac('sha256', Buffer.from(macaroonSecret, 'hex')).update(chargeId).digest('hex');
+  const sigBuf = Buffer.from(sig, 'hex');
+  const expBuf = Buffer.from(expected, 'hex');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+  return chargeId;
+}
+
+async function authenticateMerchant(req) {
+  const auth = req.headers['authorization'];
+  if (!auth || !auth.startsWith('Bearer ')) return null;
+  const apiKey = auth.slice('Bearer '.length).trim();
+  const apiKeyHash = crypto.createHash('sha256').update(apiKey).digest('hex');
+  const { rows } = await pool.query(
+    'SELECT id FROM merchants WHERE api_key_hash = $1 AND disabled_at IS NULL',
+    [apiKeyHash],
+  );
+  return rows.length ? rows[0].id : null;
 }
 
 function readBody(req) {
@@ -48,14 +78,24 @@ function json(res, status, obj) {
 
 const server = http.createServer(async (req, res) => {
   try {
-    // POST /v1/charges — a merchant backend calls this; it never sees a Lightning node.
+    // POST /v1/charges — a merchant backend calls this with its own API key. It never sees a
+    // Lightning node, and it can only ever create charges attributed to its own merchant_id.
     if (req.method === 'POST' && req.url === '/v1/charges') {
+      const merchantId = await authenticateMerchant(req);
+      if (!merchantId) return json(res, 401, { error: 'invalid or missing merchant API key' });
+
       const { amount_sats, resource_id } = await readBody(req);
       if (!amount_sats || !resource_id) return json(res, 400, { error: 'amount_sats and resource_id required' });
 
       const chargeId = crypto.randomUUID();
-      const inv = await cli('invoice', `${amount_sats * 1000}msat`, `charge-${chargeId}`, `konfirm charge for ${resource_id}`);
-      charges.set(chargeId, { paymentHash: inv.payment_hash, amountMsat: amount_sats * 1000, resourceId: resource_id, settled: false });
+      const amountMsat = amount_sats * 1000;
+      const inv = await cli('invoice', `${amountMsat}msat`, `charge-${chargeId}`, `konfirm charge for ${resource_id}`);
+
+      await pool.query(
+        `INSERT INTO charges (id, merchant_id, resource_id, amount_msat, payment_hash, bolt11)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [chargeId, merchantId, resource_id, amountMsat, inv.payment_hash, inv.bolt11],
+      );
 
       return json(res, 200, {
         charge_id: chargeId,
@@ -66,10 +106,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     // GET /v1/charges/:id?macaroon=... — a merchant backend polls this to find out if it got
-    // paid. The macaroon is verified server-side (HMAC, secret never leaves the facilitator) so
-    // a merchant can't be tricked into trusting a chargeId it didn't actually get a real
-    // macaroon for. The facilitator independently checks its own node's invoice status too; it
-    // never trusts a client's say-so on either axis.
+    // paid. The macaroon is verified server-side (HMAC, secret never leaves the facilitator, now
+    // persisted so this still works across a facilitator restart). Settlement is cross-checked
+    // against the hub node's own invoice status, never trusted from the client or from our own
+    // cached flag alone.
     const url = new URL(req.url, 'http://localhost');
     const match = url.pathname.match(/^\/v1\/charges\/([a-f0-9-]+)$/);
     if (req.method === 'GET' && match) {
@@ -77,16 +117,20 @@ const server = http.createServer(async (req, res) => {
       const macaroon = url.searchParams.get('macaroon');
       if (verifyMacaroon(macaroon) !== chargeId) return json(res, 401, { error: 'invalid macaroon' });
 
-      const charge = charges.get(chargeId);
-      if (!charge) return json(res, 404, { error: 'unknown charge' });
+      const { rows } = await pool.query('SELECT * FROM charges WHERE id = $1', [chargeId]);
+      if (!rows.length) return json(res, 404, { error: 'unknown charge' });
+      const charge = rows[0];
 
-      if (!charge.settled) {
+      if (charge.status !== 'settled') {
         const all = await cli('listinvoices');
-        const inv = all.invoices.find((i) => i.payment_hash === charge.paymentHash);
-        if (inv && inv.status === 'paid') charge.settled = true;
+        const inv = all.invoices.find((i) => i.payment_hash === charge.payment_hash);
+        if (inv && inv.status === 'paid') {
+          await pool.query("UPDATE charges SET status = 'settled', settled_at = now() WHERE id = $1", [chargeId]);
+          charge.status = 'settled';
+        }
       }
 
-      return json(res, 200, { charge_id: chargeId, resource_id: charge.resourceId, settled: charge.settled });
+      return json(res, 200, { charge_id: chargeId, resource_id: charge.resource_id, settled: charge.status === 'settled' });
     }
 
     json(res, 404, { error: 'not found' });
@@ -96,4 +140,12 @@ const server = http.createServer(async (req, res) => {
 });
 
 const PORT = process.env.PORT || 4030;
-server.listen(PORT, () => console.log(`Konfirm facilitator on :${PORT}, hub node dir ${LIGHTNING_DIR}`));
+loadOrCreateMacaroonSecret()
+  .then((secret) => {
+    macaroonSecret = secret;
+    server.listen(PORT, () => console.log(`Konfirm facilitator on :${PORT}, hub node dir ${LIGHTNING_DIR}, DB-backed`));
+  })
+  .catch((e) => {
+    console.error('failed to load macaroon secret from DB', e);
+    process.exit(1);
+  });

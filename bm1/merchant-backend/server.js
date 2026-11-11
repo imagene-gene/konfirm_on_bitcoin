@@ -6,13 +6,19 @@
 const http = require('http');
 
 const FACILITATOR_URL = process.env.FACILITATOR_URL || 'http://127.0.0.1:4030';
+const MERCHANT_API_KEY = process.env.MERCHANT_API_KEY; // issued once by facilitator/provision-merchant.js
 const PRICE_SATS = 1;
 const RESOURCE_ID = 'the-answer';
+
+if (!MERCHANT_API_KEY) {
+  console.error('MERCHANT_API_KEY is required — provision one with bm1/facilitator/provision-merchant.js');
+  process.exit(1);
+}
 
 function post(url, body) {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(body);
-    const req = http.request(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': data.length } }, (res) => {
+    const req = http.request(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': data.length, 'Authorization': `Bearer ${MERCHANT_API_KEY}` } }, (res) => {
       let out = '';
       res.on('data', (d) => (out += d));
       res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(out) }));
