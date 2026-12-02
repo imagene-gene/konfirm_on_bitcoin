@@ -40,7 +40,7 @@ function parseChallenge(wwwAuth) {
   const { macaroon, invoice } = parseChallenge(first.headers['www-authenticate']);
 
   console.log('[agent] paying invoice over the real Lightning channel...');
-  const payResult = await cli('pay', invoice);
+  const payResult = await cli('-k', 'xpay', `invstring=${invoice}`); // xpay: `pay` is removed after CLN v27.03
   console.log(`[agent] payment settled, preimage=${payResult.payment_preimage}`);
 
   console.log('[agent] retrying with L402 credential...');

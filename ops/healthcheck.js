@@ -16,9 +16,22 @@ const NODES = {
   relay: `${BASE}/node-relay`,
   agent: `${BASE}/node-b`,
 };
+// A response is only healthy if it says what a live, correctly-authenticating service would say:
+// the facilitator probe (a GET with no macaroon) must answer 401, the merchant-backend (a GET
+// with no L402 header) must answer 402. Any status — or a 500 — used to count as "up".
 const HTTP_ENDPOINTS = {
-  facilitator: process.env.FACILITATOR_URL || 'http://127.0.0.1:4030/v1/charges/00000000-0000-0000-0000-000000000000',
-  'merchant-backend': process.env.MERCHANT_URL || 'http://127.0.0.1:4031/paid-resource',
+  facilitator: {
+    url: process.env.FACILITATOR_URL || 'http://127.0.0.1:4030/v1/charges/00000000-0000-0000-0000-000000000000',
+    expect: [401],
+  },
+  // A forged L402 credential, not a bare GET: a bare GET makes the merchant create a real charge
+  // and hub invoice on every probe (53k junk invoices by 2026-12-01). This still exercises
+  // merchant-backend → facilitator end to end, and must come back 401.
+  'merchant-backend': {
+    url: process.env.MERCHANT_URL || 'http://127.0.0.1:4031/paid-resource',
+    headers: { Authorization: 'L402 00000000-0000-0000-0000-000000000000.00:00' },
+    expect: [401],
+  },
 };
 
 async function cli(dir, ...args) {
@@ -26,11 +39,12 @@ async function cli(dir, ...args) {
   return JSON.parse(stdout);
 }
 
-function httpGet(url) {
+function httpGet(url, expect = [], headers = {}) {
   return new Promise((resolve) => {
-    const req = http.get(url, { timeout: 3000 }, (res) => {
+    const req = http.get(url, { timeout: 3000, headers }, (res) => {
       res.resume();
-      resolve({ ok: true, status: res.statusCode });
+      const status = res.statusCode;
+      resolve({ ok: expect.length === 0 ? true : expect.includes(status), status });
     });
     req.on('error', (e) => resolve({ ok: false, error: String(e.message) }));
     req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'timeout' }); });
@@ -69,6 +83,29 @@ async function checkNode(name, dir) {
   }
 }
 
+// The hub can be "up" with every channel normal and still be useless: with no outbound
+// liquidity every merchant payout fails at routing; with no inbound, no agent can pay a charge.
+// That was the real state on 2026-11-30 (hub spendable 0) and the old checks reported green.
+const HUB_MIN_OUTBOUND_MSAT = Number(process.env.HUB_MIN_OUTBOUND_MSAT || 100000);
+const HUB_MIN_INBOUND_MSAT = Number(process.env.HUB_MIN_INBOUND_MSAT || 100000);
+async function checkHubLiquidity() {
+  try {
+    const { channels } = await cli(NODES.hub, 'listpeerchannels');
+    const normal = channels.filter((c) => c.state === 'CHANNELD_NORMAL');
+    const outbound = normal.reduce((s, c) => s + Number(c.spendable_msat), 0);
+    const inbound = normal.reduce((s, c) => s + Number(c.receivable_msat), 0);
+    return {
+      ok: outbound >= HUB_MIN_OUTBOUND_MSAT && inbound >= HUB_MIN_INBOUND_MSAT,
+      outbound_msat: outbound,
+      inbound_msat: inbound,
+      min_outbound_msat: HUB_MIN_OUTBOUND_MSAT,
+      min_inbound_msat: HUB_MIN_INBOUND_MSAT,
+    };
+  } catch (e) {
+    return { ok: false, error: String(e.message || e) };
+  }
+}
+
 async function checkDb() {
   try {
     await pool.query('SELECT 1');
@@ -81,7 +118,8 @@ async function checkDb() {
 (async () => {
   const results = { bitcoind: await checkBitcoind(), db: await checkDb() };
   for (const [name, dir] of Object.entries(NODES)) results[`node:${name}`] = await checkNode(name, dir);
-  for (const [name, url] of Object.entries(HTTP_ENDPOINTS)) results[`http:${name}`] = await httpGet(url);
+  results['hub:liquidity'] = await checkHubLiquidity();
+  for (const [name, { url, expect, headers }] of Object.entries(HTTP_ENDPOINTS)) results[`http:${name}`] = await httpGet(url, expect, headers);
 
   const failing = Object.entries(results).filter(([, r]) => !r.ok).map(([k]) => k);
   const report = { timestamp: new Date().toISOString(), status: failing.length ? 'degraded' : 'ok', failing, results };

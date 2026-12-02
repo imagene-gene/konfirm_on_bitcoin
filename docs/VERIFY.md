@@ -106,6 +106,8 @@ from bitcoind's own PSBT/multisig RPCs — no custom contract-equivalent logic (
   needs real key custody, exactly as flagged for the Stellar facilitator key hardening work.
 
 ## How to rerun BM1
+Historical: `bm1/resource-server/` was deleted 2026-12-01 (recover it from git history). The
+current BM1 path is the facilitator + merchant-backend rerun further down, or `node ops/prove-all.js`.
 ```
 BASE=bm1/devnet
 LIGHTNING_DIR="$BASE/node-a" PORT=4021 node bm1/resource-server/server.js &
@@ -206,7 +208,8 @@ the L402 mechanism, not a demo of Konfirm as a payment processor.
   the invoice-issuing node.
 - `bm1/resource-server/` and `bm1/agent-client/` are left in place (agent-client needed no
   changes — it was already topology-agnostic) for history; `resource-server/` is superseded by
-  `facilitator/` + `merchant-backend/` and should not be used as the integration model.
+  `facilitator/` + `merchant-backend/` and should not be used as the integration model
+  (deleted 2026-12-01; it lives in git history).
 
 ## Result (recorded run)
 ```
@@ -343,8 +346,7 @@ deposit still has not arrived, 10 days after the first check. External dependenc
 - The encrypted backup exists but **has not been moved off this machine**.
 - No real watchtower. No HSM/KMS (keys are still in local wallet files, now at least backed up).
 - Still regtest-only; signet is still blocked on an external deposit.
-- No merchant payout leg from the facilitator's hub-node channel balance to the merchant — funds
-  settle into Konfirm's own node and stop there.
+- ~~No merchant payout leg~~ — closed 2026-11-30, see "Merchant payouts" below.
 
 ## How to rerun the launch-readiness checks
 ```
@@ -368,3 +370,104 @@ node ops/healthcheck.js
 BACKUP_PASSPHRASE="..." ops/backup-keys.sh
 BACKUP_PASSPHRASE="..." ops/restore-drill.sh ops/.backups/<archive>.tar.enc
 ```
+
+---
+
+# Merchant payouts (2026-11-30, regtest)
+
+Before this, a merchant's charge proceeds settled into Konfirm's hub node and never left — the
+product took money and paid nobody. Now a merchant withdraws to an invoice from its own wallet
+(any Lightning wallet; still no node required).
+
+## What was built
+- `payouts` table (`db/schema.sql`): `payment_hash UNIQUE` (an invoice can never be paid out
+  twice, by anyone), `UNIQUE (merchant_id, idempotency_key)`.
+- Facilitator (`bm1/facilitator/server.js`):
+  - `GET /v1/balance` — settled charges − succeeded payouts (amount + actual fee) − pending
+    payouts (amount + max fee, reserved). Paid-but-never-polled charges are synced from the hub
+    node first, so an agent that pays and walks away still credits the merchant.
+  - `POST /v1/payouts {bolt11}` + required `Idempotency-Key` header. Rejects undecodable,
+    amountless, expired, wrong-network and hub-payable invoices. Balance check + reservation run
+    under a `SELECT ... FOR UPDATE` row lock on the merchant. Paid with **`xpay`** (`pay` is
+    deprecated in CLN v26.06, removed after v27.03). Max fee = max(5000 msat, 1%).
+  - `GET /v1/payouts/:id` — scoped to the calling merchant.
+  - Outcome is read from the hub node's own `listpays` ledger, never inferred from whether the
+    `xpay` call threw: `complete` → succeeded (fee recorded), `failed` → failed (reservation
+    released), no ledger entry → failed only if the attempt errored or the row is >5 min old.
+- `ops/healthcheck.js`: new `hub:liquidity` check (outbound and inbound vs thresholds,
+  `HUB_MIN_OUTBOUND_MSAT` / `HUB_MIN_INBOUND_MSAT`, default 100000 msat).
+
+## Findings along the way
+- **The hub had zero outbound liquidity.** The relay opened the hub's only channel, so everything
+  the hub had received sat under its channel reserve — `spendable_msat: 0`. Konfirm could take
+  payments and could not pay out one sat, while every health check reported green. Fixed
+  operationally: funded the hub on-chain (0.05 BTC) and opened a hub-funded 2M sat channel to the
+  relay (`215x1x0`, funding tx `2d4e18ef...79927`). Fixed for detection: `hub:liquidity` check,
+  verified both ways (green at real liquidity; `degraded`, exit 1, when the threshold exceeds it).
+- **The first concurrency test was fake.** A 2-request race still passed with the row lock
+  deliberately removed (the requests never overlapped). Rewritten as 8 simultaneous requests with
+  room for one; against the lock-less code it **failed for real** — 2 payouts succeeded and the
+  relay received 16000 msat. With the lock restored it passes: 1 paid, 7 × 409.
+
+## Result — `node ops/prove-all.js`: ALL PROOFS PASSED 26/26
+New payout proofs (9), each cross-checked on the recipient node's own `listinvoices`:
+- no balance → 409, recipient received nothing
+- 3 × 10 sat charges paid by the agent, never polled → balance 30000 msat
+- rejects missing Idempotency-Key, garbage, amountless, hub-payable invoices (400)
+- payout of 10 sat succeeds; relay ledger shows 10000 msat received; hub `listpays` complete
+- replay with the same key → same `payout_id`; relay still received exactly 10000 msat once
+- same invoice under a new key → 409; reused key with a new invoice → 409
+- another merchant's API key cannot read the payout (404)
+- destination rejects the payment (invoice deleted at the wallet, CLN code 203) → payout
+  `failed`, reservation released, balance back to exactly where it was
+- 8 concurrent payouts against a balance with room for one → exactly 1 succeeds, 7 × 409,
+  relay received 8000 msat total (verified to FAIL with the lock removed)
+
+## Open, and why it matters
+- **API-key compromise drains a merchant's balance.** Anyone with the key can withdraw to any
+  invoice. Mitigation not built: payout-destination allowlist, withdrawal limits, or a second
+  factor on payouts. This is the cheapest attack on the system now that money can leave.
+- **Liquidity is manual.** The check now alerts; nothing rebalances or tops up automatically.
+- The agent side (`agent-client`, harness) still uses the deprecated `pay`; migrate to `xpay`
+  before upgrading CLN past v27.03.
+
+---
+
+# Audit + prioritized fix loop (2026-12-01 → 2026-12-02, regtest)
+
+Whole-repo audit, then fix → test → verify, highest priority first. Every fix has a regression
+test in `ops/prove-all.js`; the money/security ones were first reproduced live on the old code.
+
+## Fixed (with the evidence that the bug was real)
+| Priority | Bug | Proof it was real | Fix |
+|---|---|---|---|
+| Must | One payment = unlimited calls; preimage never checked | Live: 1 sat paid → three 200s; garbage preimage → 200 | `POST /v1/charges/:id/redeem` checks sha256(preimage) = payment_hash, node says paid, `redeemed_at` set once → replay 409, wrong preimage 401 |
+| Must | Healthcheck ran every ~10 s, not 5 min | 2,616 runs in one morning, 43 MB log | `KeepAlive` off for the healthcheck job (`ops/install-services.sh` + live plist) |
+| Must | Each healthcheck created a real charge + invoice | 53,629 hub invoices, 35 ever paid | Probe with a forged L402 credential → 401, creates nothing; test asserts charge count unchanged |
+| Must | Reconciler never saw late money | Code path: expiry ran before the scan, attested/expired links never rescanned | Scan every link < 30 days old first, expire only links with no confirmed funds; test: confirm-after-expiry → attested, second payment → overpaid |
+| Must | Stolen API key can withdraw to any wallet | Design: payout destination was whatever invoice the caller sent | `payout_destinations` allowlist, editable only via operator script `bm1/facilitator/allow-payout-destination.js`; test: thief-wallet invoice → 403, thief invoice stays unpaid, balance untouched |
+| Should | Balance/payout polled the node once per open charge | Measured: 1,777 ms at 200 unpaid charges (~9 ms each; ~45 s for the dev merchant's junk) | Cursor sync on CLN's `updated_index`, paged 500/page (an unpaged catch-up hit execFile's 1 MB cap → 500, caught on the first try); steady state 320 ms; boot-time catch-up (cold: 41k invoices, 113 s) |
+| Should | Failed payout could keep its reservation forever | Live: xpay returned failure before listpays said `failed`; row stayed `pending` | Re-check the ledger up to 5 s after xpay; every balance/payout call resolves the merchant's pending payouts; test forces a stale `pending` row and asserts release |
+| Should | Hub kept every expired invoice forever | 41,583 expired + 12,825 unpaid invoices | CLN autoclean: `autoclean-expiredinvoices-age=86400` (paid invoices never cleaned — they are settlement evidence), persisted in `node-a/regtest/config.setconfig` |
+| Should | Services listened on all interfaces | `lsof`: `*:4030`, `*:4031` | Bind `127.0.0.1` unless `HOST` is set; verified `127.0.0.1:4030/4031` |
+| Should | 500s leaked command lines/paths and weren't logged | Code read: error text echoed to caller | Log server-side, return `internal error`; test forces a real 500 and asserts no `lightning-cli`/path in the body |
+| Should | Charges "expired" at 24 h, invoices payable 7 days | CLN default invoice expiry | Invoices created with 86400 s expiry |
+| Should | `resource_id` unvalidated | `{"resource_id":{"a":1}}` stored as `[object Object]` | string, ≤ 200 chars |
+| Should | Agent side used deprecated `pay` | `pay` removed after CLN v27.03 | `xpay` in `agent-client` and the harness |
+| Lean | Dead code | Grep: no references | Deleted `bm1/resource-server/`, `bm3/migrate-json-to-db.js` (git history keeps both); `cliNamed` one line; `migrate.js` reuses `lib/db` |
+
+## Not done, and why
+- **Stale key backup** — archive sealed 2026-11-10; hub and relay channel backups changed 2026-12-02;
+  28 payouts, 27 merchants and the allowlist are not in it. Needs the operator's passphrase: re-run
+  `ops/backup-keys.sh` + `ops/restore-drill.sh`, then replace the off-machine copies.
+- **Hardcoded `-regtest` + RPC creds in 8 files** — deferred until signet is funded. The signet
+  `bitcoind` is not running (not launchd-supervised); last check 2026-11-30: funding address 0.
+- **Existing merchants have empty payout allowlists** — their payouts now return 403 until the
+  operator registers their wallet node (intended: fail closed).
+- **Custodial wallets** share one node id, so allowlisting one admits any user of that provider —
+  marked `shortcut:` in `allow-payout-destination.js`; move to registered BOLT12 offers first.
+
+## Result
+`node ops/prove-all.js` → **ALL PROOFS PASSED 30/30**, run twice back to back (2026-12-02), with
+the agent side on `xpay`. Healthcheck `ok`. Hub autoclean: expired invoices 41,583 → 5,653
+(the rest are < 1 day past expiry and go in later hourly cycles); paid invoices 78 → 78, untouched.

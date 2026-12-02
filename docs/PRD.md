@@ -50,8 +50,10 @@ Monitoring is now wired into `launchd` (every 5 min, confirmed firing on schedul
 `docs/VERIFY.md`.
 **Still open, unchanged in kind, not just unfinished detail**: the encrypted key backup hasn't been moved off this machine; there is
 still no real watchtower or HSM/KMS; signet is
-still blocked on the same external deposit as of 2026-11-10; the facilitator has no payout leg
-from its hub-node channel balance to a merchant. Evaluated and rejected: swapping to Lightning
+still blocked on the same external deposit as of 2026-11-30; ~~the facilitator has no payout leg~~
+(closed 2026-11-30: merchant payouts via `xpay`, idempotent, row-locked, 26/26 proofs — see
+`docs/VERIFY.md` "Merchant payouts"; new top open risk: a stolen API key can withdraw a merchant's
+balance). Evaluated and rejected: swapping to Lightning
 Labs' `aperture` for L402 (LND-only, incompatible with this CLN-based stack).
 
 ## BM1 scope (current, post-rebuild)
@@ -66,8 +68,8 @@ Labs' `aperture` for L402 (LND-only, incompatible with this CLN-based stack).
   contract actually "one API call, like Stripe," per the brief's own Jobs principle.
 - `agent-client/`: unchanged from the original BM1 — it was already topology-agnostic, calling
   the resource server, parsing the 402 challenge, paying via its own Lightning RPC.
-- `resource-server/` (original): superseded, kept for history only. Do not use as the
-  integration model — it's the thing the rebuild fixed.
+- `resource-server/` (original): superseded by the rebuild; deleted 2026-12-01 (in git history
+  before that date). It's the thing the rebuild fixed — not an integration model.
 - No custom contract-equivalent logic anywhere — reuse CLN's own HTLC/invoice/routing mechanics
   (Wozniak rule: fewer custom lines is a security property).
 
